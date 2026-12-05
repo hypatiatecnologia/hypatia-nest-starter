@@ -20,7 +20,7 @@ npm run lint:ci            # ESLint sem fix (CI)
 npm run type-check         # tsc --noEmit
 npm test                   # Jest
 npm run test:cov           # cobertura
-npm run test:ci            # testes relacionados aos arquivos alterados
+npm run test:scripts       # contratos dos scripts shell (node:test)
 
 # Infra local
 docker compose up -d postgres redis rabbitmq

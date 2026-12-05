@@ -94,7 +94,7 @@ npm run type-check
 npm test -- --runInBand
 npm run test:scripts
 npm run build
-npm audit --audit-level=high
+npm audit --omit=dev --audit-level=high
 ```
 
 CI keeps quality, dependency/secret scanning, and container scanning as separate gates.
