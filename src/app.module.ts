@@ -12,6 +12,7 @@ import { resolveCorrelationId } from './common/correlation/correlation.context';
 import { JwtAuthGuard } from './common/auth/jwt-auth.guard';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { buildLogRedactPaths } from './common/logging/redact-payload';
+import { FailOpenThrottlerStorage } from './common/throttling/fail-open-throttler-storage';
 import { discoverFeatureModules } from './common/module-discovery/module-discovery';
 import { HttpClientModule } from './http/http-client.module';
 import { HttpClientError } from './http/http-client.error';
@@ -121,9 +122,13 @@ export class AppModule {
             // Redis storage in production so the limit holds across replicas;
             // in-memory elsewhere (tests/dev must not require a live Redis).
             // Reuses the RedisService connection — closed on shutdown, no
-            // second unmanaged client.
+            // second unmanaged client. Fails open on Redis outages (ADR 0009).
             ...(appConfig.nodeEnv === 'production'
-              ? { storage: new ThrottlerStorageRedisService(redis.getClient()) }
+              ? {
+                  storage: new FailOpenThrottlerStorage(
+                    new ThrottlerStorageRedisService(redis.getClient()),
+                  ),
+                }
               : {}),
           }),
         }),
