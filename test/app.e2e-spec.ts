@@ -157,4 +157,29 @@ describe('App (e2e)', () => {
 
     expect(response.body.code).toBe('invalid_input');
   });
+
+  it('POST /example/events rejects malformed JSON with 400 invalid_input', async () => {
+    const response = await request(app.getHttpServer())
+      .post('/example/events')
+      .set(API_KEY_HEADER, 'test-internal-api-key')
+      .set('Content-Type', 'application/json')
+      .send('{"type": "example.created", "secret-fragment')
+      .expect(400);
+
+    expect(response.body.code).toBe('invalid_input');
+    // Parser messages quote the raw body; the client must never see it echoed.
+    expect(JSON.stringify(response.body)).not.toContain('secret-fragment');
+    expect(JSON.stringify(response.body)).not.toContain('position');
+  });
+
+  it('POST /example/events rejects oversized bodies with 413 payload_too_large', async () => {
+    const response = await request(app.getHttpServer())
+      .post('/example/events')
+      .set(API_KEY_HEADER, 'test-internal-api-key')
+      .send({ type: 'example.created', payload: { blob: 'x'.repeat(200 * 1024) } })
+      .expect(413);
+
+    expect(response.body.code).toBe('payload_too_large');
+    expect(response.body.message).toBe('Payload too large');
+  });
 });

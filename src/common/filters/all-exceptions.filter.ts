@@ -34,18 +34,33 @@ export class AllExceptionsFilter implements ExceptionFilter {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
+    const clientError = resolveExposedClientError(exception);
     const status =
-      exception instanceof HttpException ? exception.getStatus() : HttpStatus.INTERNAL_SERVER_ERROR;
+      exception instanceof HttpException
+        ? exception.getStatus()
+        : (clientError?.status ?? HttpStatus.INTERNAL_SERVER_ERROR);
     const correlationId = request.correlationId ?? CorrelationContext.get();
     // Strip query string — tokens/PII in ?query must not echo to clients or logs.
     const path = sanitizeRequestPath(request.url);
     const exposeClientDetails = status < HttpStatus.INTERNAL_SERVER_ERROR;
 
-    this.logInternalIfNeeded(exception, request.method, path, correlationId, exposeClientDetails);
+    if (clientError) {
+      // Client mistake (malformed JSON, oversized body): no stack, warn level.
+      this.logger.warn(
+        { method: request.method, url: path, statusCode: status, correlationId },
+        `${request.method} ${path} — client error ${status}`,
+      );
+    } else {
+      this.logInternalIfNeeded(exception, request.method, path, correlationId, exposeClientDetails);
+    }
     response.status(status).json({
       statusCode: status,
-      code: exposeClientDetails ? resolveErrorCode(exception) : 'internal_error',
-      ...this.resolveBody(exception, exposeClientDetails),
+      ...(clientError
+        ? { code: clientError.code, message: clientError.message }
+        : {
+            code: exposeClientDetails ? resolveErrorCode(exception) : 'internal_error',
+            ...this.resolveBody(exception, exposeClientDetails),
+          }),
       ...(correlationId ? { correlationId } : {}),
       path,
       timestamp: new Date().toISOString(),
@@ -113,4 +128,44 @@ export class AllExceptionsFilter implements ExceptionFilter {
 function sanitizeRequestPath(url: string): string {
   const separator = url.indexOf('?');
   return separator === -1 ? url : url.slice(0, separator);
+}
+
+/**
+ * Non-HttpException errors in the http-errors shape (body-parser's
+ * `entity.parse.failed`, `entity.too.large`, …) carry a 4xx `status` and
+ * `expose: true`. Their `message` may contain request body fragments, so the
+ * client only gets a generic message per status.
+ */
+const CLIENT_ERROR_RESPONSES: Record<number, { code: string; message: string }> = {
+  [HttpStatus.BAD_REQUEST]: { code: 'invalid_input', message: 'Invalid request' },
+  [HttpStatus.PAYLOAD_TOO_LARGE]: { code: 'payload_too_large', message: 'Payload too large' },
+  [HttpStatus.UNSUPPORTED_MEDIA_TYPE]: {
+    code: 'unsupported_media_type',
+    message: 'Unsupported media type',
+  },
+};
+
+function resolveExposedClientError(
+  exception: unknown,
+): { status: number; code: string; message: string } | undefined {
+  if (exception instanceof HttpException || typeof exception !== 'object' || exception === null) {
+    return undefined;
+  }
+
+  const candidate = exception as { status?: unknown; statusCode?: unknown; expose?: unknown };
+  const status = typeof candidate.status === 'number' ? candidate.status : candidate.statusCode;
+  if (
+    candidate.expose !== true ||
+    typeof status !== 'number' ||
+    !Number.isInteger(status) ||
+    status < 400 ||
+    status > 499
+  ) {
+    return undefined;
+  }
+
+  return {
+    status,
+    ...(CLIENT_ERROR_RESPONSES[status] ?? { code: 'client_error', message: 'Bad request' }),
+  };
 }
