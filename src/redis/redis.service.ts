@@ -1,4 +1,4 @@
-import { Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
 import { AppConfig } from '../config/configuration';
@@ -16,7 +16,7 @@ import { AppConfig } from '../config/configuration';
  * tests. Add methods here as real use cases appear.
  */
 @Injectable()
-export class RedisService implements OnModuleDestroy {
+export class RedisService implements OnApplicationShutdown {
   private readonly logger = new Logger(RedisService.name);
   private readonly client: Redis;
 
@@ -39,7 +39,7 @@ export class RedisService implements OnModuleDestroy {
   /**
    * Underlying ioredis connection — for libraries that accept a client
    * (e.g. throttler storage). Sharing it keeps a single connection whose
-   * lifecycle ends in onModuleDestroy.
+   * lifecycle ends in onApplicationShutdown.
    */
   getClient(): Redis {
     return this.client;
@@ -79,7 +79,9 @@ export class RedisService implements OnModuleDestroy {
     await this.client.del(key);
   }
 
-  onModuleDestroy(): void {
+  // Runs after RabbitMqService.onModuleDestroy drains in-flight handlers,
+  // which still need Redis to release dedupe claims.
+  onApplicationShutdown(): void {
     this.client.disconnect();
   }
 }

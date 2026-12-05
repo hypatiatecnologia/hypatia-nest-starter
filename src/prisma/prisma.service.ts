@@ -1,4 +1,4 @@
-import { Injectable, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
+import { Injectable, OnApplicationShutdown, OnModuleInit } from '@nestjs/common';
 import { PrismaClient } from '@prisma/client';
 
 /**
@@ -17,12 +17,14 @@ import { PrismaClient } from '@prisma/client';
  * regenerate (it also runs on npm install via postinstall).
  */
 @Injectable()
-export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
+export class PrismaService extends PrismaClient implements OnModuleInit, OnApplicationShutdown {
   async onModuleInit(): Promise<void> {
     await this.$connect();
   }
 
-  async onModuleDestroy(): Promise<void> {
+  // onApplicationShutdown runs after every onModuleDestroy and after the HTTP
+  // server is disposed, so in-flight requests and message handlers finish first.
+  async onApplicationShutdown(): Promise<void> {
     await this.$disconnect();
   }
 }
