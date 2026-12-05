@@ -4,13 +4,15 @@ import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { ThrottlerStorageRedisService } from '@nest-lab/throttler-storage-redis';
 import { LoggerModule } from 'nestjs-pino';
-import { randomUUID } from 'crypto';
+import { IncomingMessage } from 'http';
 import { config as loadDotenv } from 'dotenv';
 import loadConfiguration, { AppConfig, validateConfig } from './config/configuration';
 import { CORRELATION_ID_HEADER } from './common/correlation/correlation.constants';
+import { resolveCorrelationId } from './common/correlation/correlation.context';
 import { JwtAuthGuard } from './common/auth/jwt-auth.guard';
 import { AllExceptionsFilter } from './common/filters/all-exceptions.filter';
 import { buildLogRedactPaths } from './common/logging/redact-payload';
+import { FailOpenThrottlerStorage } from './common/throttling/fail-open-throttler-storage';
 import { discoverFeatureModules } from './common/module-discovery/module-discovery';
 import { HttpClientModule } from './http/http-client.module';
 import { HttpClientError } from './http/http-client.error';
@@ -39,6 +41,16 @@ import { HealthController } from './health.controller';
  * decorators cannot await. main.ts and the e2e tests both call
  * `AppModule.register()`, so tests always boot the exact production wiring.
  */
+/**
+ * pino request id: the sanitized caller correlation id, independent of
+ * middleware order. Reuses the id the correlation middleware already resolved
+ * when it ran first, so logs and responses never disagree.
+ */
+export function resolveRequestId(req: IncomingMessage): string {
+  const resolved = (req as IncomingMessage & { correlationId?: string }).correlationId;
+  return resolved ?? resolveCorrelationId(req.headers[CORRELATION_ID_HEADER]);
+}
+
 @Module({})
 export class AppModule {
   static async register(): Promise<DynamicModule> {
@@ -65,11 +77,7 @@ export class AppModule {
                 : undefined,
             // Reuse the caller's correlation id as pino's request id: one grep
             // then finds gateway, API, and worker logs for the same request.
-            genReqId: (req) => {
-              const header = req.headers[CORRELATION_ID_HEADER];
-              const value = Array.isArray(header) ? header[0] : header;
-              return value ?? randomUUID();
-            },
+            genReqId: resolveRequestId,
             customProps: (req) => ({ correlationId: req.id }),
             // Allowlist access-log fields: default serializers include cookies,
             // arbitrary headers, query parameters, and response Set-Cookie.
@@ -114,9 +122,13 @@ export class AppModule {
             // Redis storage in production so the limit holds across replicas;
             // in-memory elsewhere (tests/dev must not require a live Redis).
             // Reuses the RedisService connection — closed on shutdown, no
-            // second unmanaged client.
+            // second unmanaged client. Fails open on Redis outages (ADR 0009).
             ...(appConfig.nodeEnv === 'production'
-              ? { storage: new ThrottlerStorageRedisService(redis.getClient()) }
+              ? {
+                  storage: new FailOpenThrottlerStorage(
+                    new ThrottlerStorageRedisService(redis.getClient()),
+                  ),
+                }
               : {}),
           }),
         }),

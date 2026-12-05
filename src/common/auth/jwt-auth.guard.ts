@@ -76,11 +76,13 @@ export class JwtAuthGuard implements CanActivate {
   }
 
   private extractBearerToken(authorization?: string): string | null {
-    if (!authorization?.startsWith('Bearer ')) {
+    // Auth schemes are case-insensitive (RFC 7235 §2.1).
+    const scheme = 'bearer ';
+    if (authorization?.slice(0, scheme.length).toLowerCase() !== scheme) {
       return null;
     }
 
-    const token = authorization.slice('Bearer '.length).trim();
+    const token = authorization.slice(scheme.length).trim();
     return token || null;
   }
 }

@@ -55,15 +55,18 @@ trap cleanup EXIT
 echo "Creating ${SERVICE_NAME} (${ARCHETYPE}) at ${TARGET_DIR}"
 
 rsync -a \
-  --exclude node_modules \
-  --exclude dist \
-  --exclude coverage \
+  --exclude /node_modules \
+  --exclude /dist \
+  --exclude /coverage \
+  --exclude /secrets \
+  --exclude /.git \
+  --exclude /.claude \
   --exclude .env \
   --exclude '.env.*' \
-  --exclude secrets \
   --exclude .aws \
   --exclude .ssh \
-  --exclude .git \
+  --exclude .DS_Store \
+  --exclude '*.log' \
   "$STARTER_DIR/" "$STAGING_DIR/"
 
 ENV_SOURCE="${STARTER_DIR}/archetypes/${ARCHETYPE}.env.example"
@@ -73,15 +76,8 @@ cp "$ENV_SOURCE" "${STAGING_DIR}/.env"
 replace() {
   local file="$1"
   if [[ -f "$file" ]]; then
-    sed -i.bak \
-      -e "s/hypatia-nest-starter/${SERVICE_NAME}/g" \
-      -e "s/hypatia-service/${SERVICE_NAME}/g" \
-      -e "s/hypatia-worker/${SERVICE_NAME}/g" \
-      -e "s/SERVICE_NAME=hypatia-service/SERVICE_NAME=${SERVICE_NAME}/g" \
-      -e "s/SERVICE_NAME=hypatia-worker/SERVICE_NAME=${SERVICE_NAME}/g" \
-      -e "s/hypatia-service\.events/${SERVICE_NAME}.events/g" \
-      -e "s/hypatia-worker\.events/${SERVICE_NAME}.events/g" \
-      "$file"
+    # Single pass: chained rules would re-match names that contain a placeholder.
+    sed -i.bak -E "s/hypatia-(nest-starter|service|worker)/${SERVICE_NAME}/g" "$file"
     rm -f "${file}.bak"
   fi
 }

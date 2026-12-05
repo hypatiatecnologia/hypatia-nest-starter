@@ -143,6 +143,170 @@ describe('HttpClientService', () => {
   describe('retry behavior', () => {
     beforeEach(() => jest.useFakeTimers());
 
+    const networkError = (code: string) =>
+      Object.assign(new TypeError('fetch failed'), {
+        cause: Object.assign(new Error(code), { code }),
+      });
+
+    it('does not follow redirects (redirect: manual) and surfaces 3xx as HttpClientError', async () => {
+      global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 302 });
+      const promise = new HttpClientService().get('https://api.example.com/moved', {
+        headers: { 'x-api-key': 'k' },
+      });
+      promise.catch(() => undefined);
+      await jest.runAllTimersAsync();
+      await expect(promise).rejects.toMatchObject({ name: 'HttpClientError', statusCode: 302 });
+      const [, init] = (global.fetch as jest.Mock).mock.calls[0] as [string, RequestInit];
+      expect(init.redirect).toBe('manual');
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('does NOT retry programming TypeErrors (e.g. invalid URL)', async () => {
+      global.fetch = jest.fn().mockRejectedValue(new TypeError('Failed to parse URL from nope'));
+      const promise = new HttpClientService().get('nope');
+      promise.catch(() => undefined);
+      await jest.runAllTimersAsync();
+      await expect(promise).rejects.toThrow('Failed to parse URL');
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('fails body serialization before any fetch and without retry', async () => {
+      global.fetch = jest.fn();
+      const stringify = jest.spyOn(JSON, 'stringify');
+      const promise = new HttpClientService().put('https://api.example.com/x', {
+        body: { n: BigInt(1) },
+      });
+      promise.catch(() => undefined);
+      await jest.runAllTimersAsync();
+      await expect(promise).rejects.toBeInstanceOf(TypeError);
+      expect(global.fetch).not.toHaveBeenCalled();
+      expect(stringify).toHaveBeenCalledTimes(1);
+    });
+
+    it('retries TypeErrors whose cause carries a network error code', async () => {
+      global.fetch = jest
+        .fn()
+        .mockRejectedValueOnce(
+          Object.assign(new TypeError('terminated'), {
+            cause: { code: 'UND_ERR_SOCKET' },
+          }),
+        )
+        .mockRejectedValueOnce(networkError('ECONNRESET'))
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: 1 }) });
+      const promise = new HttpClientService().get('https://api.example.com/x');
+      await jest.runAllTimersAsync();
+      await expect(promise).resolves.toEqual({ ok: 1 });
+      expect(global.fetch).toHaveBeenCalledTimes(3);
+    });
+
+    it('enforces an overall deadline across attempts and backoffs', async () => {
+      let calls = 0;
+      global.fetch = jest.fn().mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            calls += 1;
+            init.signal?.addEventListener('abort', () =>
+              reject(
+                Object.assign(new Error('This operation was aborted'), { name: 'AbortError' }),
+              ),
+            );
+          }),
+      );
+      const start = Date.now();
+      const promise = new HttpClientService().get('https://api.example.com/slow', {
+        timeoutMs: 1_000,
+        deadlineMs: 1_500,
+      });
+      promise.catch(() => undefined);
+      await jest.runAllTimersAsync();
+      await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      expect(Date.now() - start).toBeLessThanOrEqual(1_500);
+      expect(calls).toBe(2);
+    });
+
+    it('defaults the overall deadline to twice the per-attempt timeout', async () => {
+      global.fetch = jest.fn().mockImplementation(
+        (_url: string, init: RequestInit) =>
+          new Promise((_resolve, reject) => {
+            init.signal?.addEventListener('abort', () =>
+              reject(Object.assign(new Error('aborted'), { name: 'AbortError' })),
+            );
+          }),
+      );
+      const start = Date.now();
+      const promise = new HttpClientService().get('https://api.example.com/slow', {
+        timeoutMs: 1_000,
+      });
+      promise.catch(() => undefined);
+      await jest.runAllTimersAsync();
+      await expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      expect(Date.now() - start).toBeLessThanOrEqual(2_000);
+    });
+
+    it('honors Retry-After delta-seconds on 429', async () => {
+      global.fetch = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'retry-after': '3' }),
+        })
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: 1 }) });
+      const start = Date.now();
+      const promise = new HttpClientService().get('https://api.example.com/x');
+      await jest.runAllTimersAsync();
+      await expect(promise).resolves.toEqual({ ok: 1 });
+      expect(Date.now() - start).toBeGreaterThanOrEqual(3_000);
+    });
+
+    it('honors Retry-After HTTP-date on 503', async () => {
+      jest.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      global.fetch = jest
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 503,
+          headers: new Headers({ 'retry-after': 'Thu, 01 Jan 2026 00:00:04 GMT' }),
+        })
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: 1 }) });
+      const start = Date.now();
+      const promise = new HttpClientService().get('https://api.example.com/x');
+      await jest.runAllTimersAsync();
+      await expect(promise).resolves.toEqual({ ok: 1 });
+      expect(Date.now() - start).toBeGreaterThanOrEqual(4_000);
+    });
+
+    it('does not retry when Retry-After exceeds the remaining deadline', async () => {
+      global.fetch = jest
+        .fn()
+        .mockResolvedValue({
+          ok: false,
+          status: 429,
+          headers: new Headers({ 'retry-after': '60' }),
+        });
+      const start = Date.now();
+      const promise = new HttpClientService().get('https://api.example.com/x');
+      promise.catch(() => undefined);
+      await jest.runAllTimersAsync();
+      await expect(promise).rejects.toMatchObject({ statusCode: 429 });
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(Date.now() - start).toBeLessThan(1_000);
+    });
+
+    it('uses a 200ms exponential backoff base with full jitter', async () => {
+      jest.spyOn(Math, 'random').mockReturnValue(0.5);
+      global.fetch = jest
+        .fn()
+        .mockResolvedValueOnce({ ok: false, status: 502 })
+        .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ ok: 1 }) });
+      const start = Date.now();
+      const promise = new HttpClientService().get('https://api.example.com/x');
+      await jest.runAllTimersAsync();
+      await expect(promise).resolves.toEqual({ ok: 1 });
+      // 0.5 * 200ms * 2^1: the first retry waits ~200ms (previously ~100ms).
+      expect(Date.now() - start).toBeGreaterThanOrEqual(200);
+    });
+
     it('retries an interrupted response body instead of misclassifying it as invalid JSON', async () => {
       const abortError = new DOMException('Response body timed out', 'AbortError');
       global.fetch = jest

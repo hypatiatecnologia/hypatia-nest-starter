@@ -2,7 +2,7 @@ import { IncomingMessage, ServerResponse } from 'http';
 import { EventEmitter } from 'events';
 import { LoggerModule } from 'nestjs-pino';
 import pinoHttp, { Options } from 'pino-http';
-import { AppModule } from './app.module';
+import { AppModule, resolveRequestId } from './app.module';
 import { HttpClientError } from './http/http-client.error';
 
 describe('AppModule HTTP logging', () => {
@@ -69,5 +69,31 @@ describe('AppModule HTTP logging', () => {
       statusCode: 200,
       message: error.message,
     });
+  });
+});
+
+describe('resolveRequestId', () => {
+  function reqWith(header?: string | string[]): IncomingMessage {
+    return {
+      headers: header === undefined ? {} : { 'x-correlation-id': header },
+    } as IncomingMessage;
+  }
+
+  it('reuses a valid x-correlation-id header', () => {
+    expect(resolveRequestId(reqWith('trace-123'))).toBe('trace-123');
+  });
+
+  it('rejects unsafe header values instead of using them as the request id', () => {
+    const id = resolveRequestId(reqWith('bad\nvalue'));
+    expect(id).not.toContain('bad');
+    expect(id).toMatch(/^[A-Za-z0-9._:-]+$/);
+  });
+
+  it('rejects oversized header values', () => {
+    expect(resolveRequestId(reqWith('a'.repeat(500)))).not.toBe('a'.repeat(500));
+  });
+
+  it('generates an id when the header is missing', () => {
+    expect(resolveRequestId(reqWith())).toMatch(/^[0-9a-f-]{36}$/);
   });
 });

@@ -131,4 +131,19 @@ describe('JwtAuthGuard', () => {
 
     await expect(guard.canActivate(buildContext({}).context)).rejects.toThrow(DomainException);
   });
+
+  it('accepts the bearer scheme case-insensitively (RFC 7235)', async () => {
+    (reflector.getAllAndOverride as jest.Mock).mockReturnValue(false);
+    mockConfig({ argusJwtSecret: 'jwt-secret' });
+    const token = createToken(
+      { sub: 'user-1', exp: Math.floor(Date.now() / 1000) + 60 },
+      'jwt-secret',
+    );
+
+    for (const scheme of ['bearer', 'BEARER', 'BeArEr']) {
+      const { context, request } = buildContext({ authorization: `${scheme} ${token}` });
+      await expect(guard.canActivate(context)).resolves.toBe(true);
+      expect(request.user).toMatchObject({ sub: 'user-1', method: 'jwt' });
+    }
+  });
 });

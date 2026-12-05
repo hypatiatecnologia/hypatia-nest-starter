@@ -37,6 +37,9 @@ test('reports a missing Docker prerequisite before writing .env', () => {
   });
   assert.notEqual(result.status, 0);
   assert.match(result.stdout, /Missing prerequisite: docker/);
+  // Without external tools the script must still resolve ROOT to the fixture;
+  // a failed dirname would silently fall back to "/" and make the check vacuous.
+  assert.doesNotMatch(result.stderr, /command not found/);
   assert.equal(existsSync(join(root, '.env')), false);
 });
 

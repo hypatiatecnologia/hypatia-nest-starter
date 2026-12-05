@@ -87,10 +87,10 @@ describe('validateConfig', () => {
     const config = validateConfig({
       ...validEnv,
       NODE_ENV: 'production',
-      INTERNAL_API_KEY: 'prod-internal-api-key',
+      INTERNAL_API_KEY: 'prod-internal-api-key-0123456789ab',
     });
     expect(config.nodeEnv).toBe('production');
-    expect(config.internalApiKey).toBe('prod-internal-api-key');
+    expect(config.internalApiKey).toBe('prod-internal-api-key-0123456789ab');
   });
 
   it('rejects the localhost dev RabbitMQ default in production with messaging enabled', () => {
@@ -100,7 +100,7 @@ describe('validateConfig', () => {
         NODE_ENV: 'production',
         RABBITMQ_MODE: 'publisher',
         RABBITMQ_URL: 'amqp://hypatia:hypatia-rabbitmq-dev@localhost:5672',
-        INTERNAL_API_KEY: 'prod-internal-api-key',
+        INTERNAL_API_KEY: 'prod-internal-api-key-0123456789ab',
       }),
     ).toThrow('RABBITMQ_URL must be set explicitly in production');
   });
@@ -110,7 +110,7 @@ describe('validateConfig', () => {
       ...validEnv,
       NODE_ENV: 'production',
       RABBITMQ_MODE: 'publisher',
-      INTERNAL_API_KEY: 'prod-internal-api-key',
+      INTERNAL_API_KEY: 'prod-internal-api-key-0123456789ab',
     };
     delete env.RABBITMQ_URL;
 
@@ -121,7 +121,7 @@ describe('validateConfig', () => {
     const config = validateConfig({
       ...validEnv,
       NODE_ENV: 'production',
-      INTERNAL_API_KEY: 'prod-internal-api-key',
+      INTERNAL_API_KEY: 'prod-internal-api-key-0123456789ab',
     });
     expect(config.rabbitmqMode).toBe('off');
     expect(config.rabbitmqUrl).toBe('amqp://hypatia:hypatia-rabbitmq-dev@localhost:5672');
@@ -143,6 +143,8 @@ describe('validateConfig', () => {
       ...validEnv,
       NODE_ENV: 'production',
       ARGUS_JWT_SECRET: 'a'.repeat(32),
+      ARGUS_JWT_ISSUER: 'auth-service',
+      ARGUS_JWT_AUDIENCE: 'api',
       INTERNAL_API_KEY: '',
     });
     expect(config.argusJwtSecret).toBe('a'.repeat(32));
@@ -176,5 +178,39 @@ describe('loadConfiguration', () => {
 
   it('loads DATABASE_URL from environment', () => {
     expect(configuration().databaseUrl).toBe('postgresql://hypatia:hypatia@localhost:5432/hypatia');
+  });
+
+  it.each([
+    ['ARGUS_JWT_ISSUER', { ARGUS_JWT_AUDIENCE: 'api' }],
+    ['ARGUS_JWT_AUDIENCE', { ARGUS_JWT_ISSUER: 'auth-service' }],
+    ['ARGUS_JWT_ISSUER', { ARGUS_JWT_ISSUER: '  ', ARGUS_JWT_AUDIENCE: 'api' }],
+  ])('requires %s in production when ARGUS_JWT_SECRET is set', (missing, extra) => {
+    expect(() =>
+      validateConfig({
+        ...validEnv,
+        NODE_ENV: 'production',
+        ARGUS_JWT_SECRET: 'a'.repeat(32),
+        ...extra,
+      }),
+    ).toThrow(`${missing} is required in production when ARGUS_JWT_SECRET is set`);
+  });
+
+  it('rejects a short INTERNAL_API_KEY in production', () => {
+    expect(() =>
+      validateConfig({
+        ...validEnv,
+        NODE_ENV: 'production',
+        INTERNAL_API_KEY: 'prod-internal-api-key',
+      }),
+    ).toThrow('INTERNAL_API_KEY must be at least 32 characters in production');
+  });
+
+  it('does not require JWT issuer/audience or long API keys outside production', () => {
+    const config = validateConfig({
+      ...validEnv,
+      ARGUS_JWT_SECRET: 'short',
+      INTERNAL_API_KEY: 'short',
+    });
+    expect(config.argusJwtSecret).toBe('short');
   });
 });

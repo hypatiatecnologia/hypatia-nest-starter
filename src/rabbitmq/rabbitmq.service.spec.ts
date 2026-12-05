@@ -1,6 +1,12 @@
+import { EventEmitter } from 'events';
+import { Logger } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigModule, ConfigService } from '@nestjs/config';
-import { AmqpConnectionManagerClass, ChannelWrapper } from 'amqp-connection-manager';
+import amqpConnectionManager, {
+  AmqpConnectionManager,
+  AmqpConnectionManagerClass,
+  ChannelWrapper,
+} from 'amqp-connection-manager';
 import { ConsumeMessage } from 'amqplib';
 import configuration, { validateConfig } from '../config/configuration';
 import { CorrelationContext } from '../common/correlation/correlation.context';
@@ -291,6 +297,126 @@ describe('RabbitMqService', () => {
 
       expect(handler).not.toHaveBeenCalled();
       expect(ack).toHaveBeenCalled();
+    });
+    it('falls back to the AMQP correlationId when the envelope id is invalid', async () => {
+      const event = buildEvent({ correlationId: 'bad id\n' });
+      const message = {
+        ...buildMessage(event),
+        properties: { correlationId: 'amqp-corr-7' },
+      } as unknown as ConsumeMessage;
+      let seen: string | undefined;
+      handler.mockImplementation(async () => {
+        seen = CorrelationContext.get();
+      });
+
+      await (
+        service as unknown as { handleMessage: (message: ConsumeMessage | null) => Promise<void> }
+      ).handleMessage(message);
+
+      expect(seen).toBe('amqp-corr-7');
+    });
+  });
+
+  describe('shutdown drain', () => {
+    let calls: string[];
+    let handler: jest.Mock;
+
+    beforeEach(async () => {
+      service = await createModule('consumer');
+      calls = [];
+      handler = jest.fn();
+      const internals = service as unknown as {
+        channel: unknown;
+        connection: unknown;
+        consumerTag: string;
+      };
+      internals.channel = {
+        ack: jest.fn(() => calls.push('ack')),
+        nack: jest.fn(() => calls.push('nack')),
+        cancel: jest.fn(async () => {
+          calls.push('cancel');
+        }),
+        close: jest.fn(async () => {
+          calls.push('channel.close');
+        }),
+      };
+      internals.connection = {
+        close: jest.fn(async () => {
+          calls.push('connection.close');
+        }),
+      };
+      internals.consumerTag = 'ctag-1';
+      service.registerHandler('example.created', handler);
+    });
+
+    function startMessage() {
+      return (
+        service as unknown as { handleMessage: (message: ConsumeMessage | null) => Promise<void> }
+      ).handleMessage(buildMessage(buildEvent()));
+    }
+
+    it('waits for in-flight messages to settle before closing the channel', async () => {
+      let finish!: () => void;
+      handler.mockReturnValue(new Promise<void>((resolve) => (finish = resolve)));
+      const inFlight = startMessage();
+      await new Promise((resolve) => setImmediate(resolve));
+
+      const destroy = service.onModuleDestroy();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(calls).toEqual(['cancel']);
+
+      finish();
+      await Promise.all([inFlight, destroy]);
+      expect(calls).toEqual(['cancel', 'ack', 'channel.close', 'connection.close']);
+    });
+
+    it('closes after the drain timeout when a handler never settles', async () => {
+      handler.mockReturnValue(new Promise(() => undefined));
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      void startMessage();
+      await new Promise((resolve) => setImmediate(resolve));
+      jest.useFakeTimers();
+      try {
+        const destroy = service.onModuleDestroy();
+        await jest.advanceTimersByTimeAsync(10_000);
+        await destroy;
+        expect(calls).toEqual(['cancel', 'channel.close', 'connection.close']);
+        expect(warn).toHaveBeenCalledWith(expect.stringContaining('drain'));
+      } finally {
+        jest.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+  });
+
+  describe('channel error listener', () => {
+    it('logs ChannelWrapper setup errors instead of crashing', async () => {
+      service = await createModule('publisher');
+      const channel = Object.assign(new EventEmitter(), {
+        waitForConnect: jest.fn().mockResolvedValue(undefined),
+      });
+      const connection = Object.assign(new EventEmitter(), {
+        createChannel: jest.fn(() => channel),
+      });
+      const connect = jest
+        .spyOn(amqpConnectionManager, 'connect')
+        .mockReturnValue(connection as unknown as AmqpConnectionManager);
+      const error = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      try {
+        await (service as unknown as { connect: () => Promise<void> }).connect();
+
+        expect(() =>
+          channel.emit('error', new Error('PRECONDITION_FAILED'), { name: 'setup-1' }),
+        ).not.toThrow();
+        expect(error).toHaveBeenCalledWith(
+          expect.stringContaining('PRECONDITION_FAILED'),
+          expect.anything(),
+        );
+        expect(error.mock.calls[0][0]).toContain('setup-1');
+      } finally {
+        connect.mockRestore();
+        error.mockRestore();
+      }
     });
   });
 });

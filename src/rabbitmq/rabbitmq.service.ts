@@ -9,7 +9,10 @@ import { randomUUID } from 'crypto';
 import { z } from 'zod';
 import { AppConfig } from '../config/configuration';
 import { withTimeout } from '../common/async/with-timeout';
-import { CorrelationContext } from '../common/correlation/correlation.context';
+import {
+  CorrelationContext,
+  sanitizeCorrelationId,
+} from '../common/correlation/correlation.context';
 import { RedisService } from '../redis/redis.service';
 import { HypatiaEvent, EventHandler } from './rabbitmq.types';
 
@@ -20,6 +23,10 @@ const PUBLISH_TIMEOUT_MS = 10_000;
 const DEDUPE_TTL_SECONDS = 86_400;
 // Delay before requeueing after a failed Redis claim — see claimDedupeKey().
 const REQUEUE_BACKOFF_MS = 2_000;
+// Upper bound for in-flight handlers to settle on shutdown. After the channel
+// closes, ack/nack are silent no-ops and the dedupe claim stays, so the
+// redelivery would be skipped as a duplicate — draining avoids losing events.
+const SHUTDOWN_DRAIN_TIMEOUT_MS = 10_000;
 
 const hypatiaEventSchema = z
   .object({
@@ -55,7 +62,7 @@ const hypatiaEventSchema = z
  * drives the queue bindings in setupTopology(). Registering a handler after
  * bootstrap is a silent no-op — its binding never gets created.
  *
- * Message lifecycle on the consumer side (handleMessage):
+ * Message lifecycle on the consumer side (processMessage):
  *   parse + validate envelope → claim eventId in Redis BEFORE the handler
  *   (skip duplicates) → run handler → ack.
  *   Redis claim failure (infra outage) → requeue after a short backoff, so a
@@ -74,6 +81,7 @@ export class RabbitMqService implements OnApplicationBootstrap, OnModuleDestroy 
   private channel?: ChannelWrapper;
   private consumerTag?: string;
   private readonly handlers = new Map<string, EventHandler>();
+  private readonly inFlight = new Set<Promise<void>>();
 
   constructor(
     private readonly config: ConfigService<AppConfig, true>,
@@ -103,6 +111,9 @@ export class RabbitMqService implements OnApplicationBootstrap, OnModuleDestroy 
     if (this.consumerTag && this.channel) {
       await this.channel.cancel(this.consumerTag).catch(() => undefined);
     }
+    // Redis and Prisma disconnect in onApplicationShutdown, which Nest runs
+    // after every onModuleDestroy — handlers can still release claims here.
+    await this.drainInFlight();
     // The catches keep connection.close() running even when the channel already
     // died with the broker — shutdown must not leak the underlying socket.
     await this.channel
@@ -113,6 +124,25 @@ export class RabbitMqService implements OnApplicationBootstrap, OnModuleDestroy 
       .catch((error: Error) =>
         this.logger.warn(`RabbitMQ connection close failed: ${error.message}`),
       );
+  }
+
+  private async drainInFlight(): Promise<void> {
+    if (this.inFlight.size === 0) return;
+
+    let timer: NodeJS.Timeout | undefined;
+    const timedOut = new Promise<'timeout'>((resolve) => {
+      timer = setTimeout(() => resolve('timeout'), SHUTDOWN_DRAIN_TIMEOUT_MS);
+    });
+    const result = await Promise.race([
+      Promise.allSettled([...this.inFlight]).then(() => 'drained' as const),
+      timedOut,
+    ]);
+    clearTimeout(timer);
+    if (result === 'timeout') {
+      this.logger.warn(
+        `RabbitMQ drain timed out after ${SHUTDOWN_DRAIN_TIMEOUT_MS}ms with ${this.inFlight.size} in-flight message(s); closing channel anyway`,
+      );
+    }
   }
 
   isEnabled(): boolean {
@@ -183,6 +213,16 @@ export class RabbitMqService implements OnApplicationBootstrap, OnModuleDestroy 
       },
     });
 
+    // ChannelWrapper emits 'error' (err, { name }) when a setup function
+    // rejects (e.g. PRECONDITION_FAILED on assertQueue). Without a listener
+    // Node treats it as an unhandled EventEmitter error and crashes.
+    this.channel.on('error', (error: Error, info?: { name?: string }) => {
+      this.logger.error(
+        `RabbitMQ channel error (setup: ${info?.name ?? 'unknown'}): ${error.message}`,
+        error.stack,
+      );
+    });
+
     const channel = this.channel;
     if (!channel) {
       throw new Error('RabbitMQ channel is not available');
@@ -244,7 +284,14 @@ export class RabbitMqService implements OnApplicationBootstrap, OnModuleDestroy 
     this.logger.log(`Consuming queue ${queue} (${this.handlers.size} handler(s))`);
   }
 
-  private async handleMessage(message: ConsumeMessage | null): Promise<void> {
+  // Tracks each delivery so onModuleDestroy can drain it before closing.
+  private handleMessage(message: ConsumeMessage | null): Promise<void> {
+    const task = this.processMessage(message).finally(() => this.inFlight.delete(task));
+    this.inFlight.add(task);
+    return task;
+  }
+
+  private async processMessage(message: ConsumeMessage | null): Promise<void> {
     if (!message || !this.channel) return;
 
     let dedupeKey: string | undefined;
@@ -274,7 +321,8 @@ export class RabbitMqService implements OnApplicationBootstrap, OnModuleDestroy 
 
       await CorrelationContext.runAsync(
         CorrelationContext.resolve(
-          event.correlationId ?? message.properties?.correlationId?.toString(),
+          sanitizeCorrelationId(event.correlationId) ??
+            sanitizeCorrelationId(message.properties?.correlationId?.toString()),
         ),
         async () => {
           await handler(event);

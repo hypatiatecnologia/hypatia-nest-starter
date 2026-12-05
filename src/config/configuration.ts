@@ -30,8 +30,8 @@ export type NodeEnv = 'development' | 'test' | 'production';
  */
 const DEV_RABBITMQ_URL = 'amqp://hypatia:hypatia-rabbitmq-dev@localhost:5672';
 
-/** Practical floor for HS256 secrets: 32 bytes (256 bits). */
-const MIN_JWT_SECRET_LENGTH = 32;
+/** Practical floor for HS256 secrets and the internal API key: 32 bytes (256 bits). */
+const MIN_SECRET_LENGTH = 32;
 
 export interface AppConfig {
   port: number;
@@ -93,31 +93,22 @@ const PRODUCTION_PLACEHOLDER_SECRETS = new Set([
   'password',
 ]);
 
-function refineProductionEnv(
-  env: {
-    NODE_ENV: NodeEnv;
-    RABBITMQ_MODE: 'off' | 'publisher' | 'consumer';
-    RABBITMQ_URL?: string;
-    ARGUS_JWT_SECRET?: string;
-    INTERNAL_API_KEY?: string;
-  },
-  ctx: z.RefinementCtx,
-): void {
+type ProductionEnv = {
+  NODE_ENV: NodeEnv;
+  RABBITMQ_MODE: RabbitMqMode;
+  RABBITMQ_URL?: string;
+  ARGUS_JWT_SECRET?: string;
+  ARGUS_JWT_ISSUER?: string;
+  ARGUS_JWT_AUDIENCE?: string;
+  INTERNAL_API_KEY?: string;
+};
+
+function refineProductionEnv(env: ProductionEnv, ctx: z.RefinementCtx): void {
   if (env.NODE_ENV !== 'production') {
     return;
   }
 
-  if (
-    env.RABBITMQ_MODE !== 'off' &&
-    (!env.RABBITMQ_URL?.trim() || env.RABBITMQ_URL.trim() === DEV_RABBITMQ_URL)
-  ) {
-    ctx.addIssue({
-      code: z.ZodIssueCode.custom,
-      path: ['RABBITMQ_URL'],
-      message:
-        'RABBITMQ_URL must be set explicitly in production when RABBITMQ_MODE is publisher or consumer (the localhost dev default is not accepted)',
-    });
-  }
+  refineProductionRabbitmq(env, ctx);
 
   const jwtSecret = env.ARGUS_JWT_SECRET?.trim();
   const apiKey = env.INTERNAL_API_KEY?.trim();
@@ -130,15 +121,55 @@ function refineProductionEnv(
     return;
   }
 
-  rejectPlaceholderSecret(ctx, 'INTERNAL_API_KEY', apiKey);
-  rejectPlaceholderSecret(ctx, 'ARGUS_JWT_SECRET', jwtSecret);
+  if (apiKey) refineProductionSecret(ctx, 'INTERNAL_API_KEY', apiKey);
+  if (jwtSecret) {
+    refineProductionSecret(ctx, 'ARGUS_JWT_SECRET', jwtSecret);
+    requireJwtIssuerAndAudience(env, ctx);
+  }
+}
 
-  if (jwtSecret && jwtSecret.length < MIN_JWT_SECRET_LENGTH) {
+function refineProductionRabbitmq(env: ProductionEnv, ctx: z.RefinementCtx): void {
+  const url = env.RABBITMQ_URL?.trim();
+  if (env.RABBITMQ_MODE === 'off' || (url && url !== DEV_RABBITMQ_URL)) {
+    return;
+  }
+
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    path: ['RABBITMQ_URL'],
+    message:
+      'RABBITMQ_URL must be set explicitly in production when RABBITMQ_MODE is publisher or consumer (the localhost dev default is not accepted)',
+  });
+}
+
+/** Placeholder and minimum-length checks shared by every production secret. */
+function refineProductionSecret(
+  ctx: z.RefinementCtx,
+  path: 'INTERNAL_API_KEY' | 'ARGUS_JWT_SECRET',
+  value: string,
+): void {
+  rejectPlaceholderSecret(ctx, path, value);
+
+  if (value.length < MIN_SECRET_LENGTH) {
     ctx.addIssue({
       code: z.ZodIssueCode.custom,
-      path: ['ARGUS_JWT_SECRET'],
-      message: `ARGUS_JWT_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} characters in production`,
+      path: [path],
+      message: `${path} must be at least ${MIN_SECRET_LENGTH} characters in production`,
     });
+  }
+}
+
+// Without iss/aud pinning, any token signed with a secret shared with another
+// service would be accepted here.
+function requireJwtIssuerAndAudience(env: ProductionEnv, ctx: z.RefinementCtx): void {
+  for (const key of ['ARGUS_JWT_ISSUER', 'ARGUS_JWT_AUDIENCE'] as const) {
+    if (!env[key]?.trim()) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key],
+        message: `${key} is required in production when ARGUS_JWT_SECRET is set`,
+      });
+    }
   }
 }
 

@@ -219,4 +219,70 @@ describe('AllExceptionsFilter', () => {
       expect.anything(),
     );
   });
+
+  it('maps body-parser malformed JSON errors to 400 invalid_input without echoing the body', () => {
+    const mockLogger = createMockLogger();
+    const { host, status, json } = createHost();
+    const err = Object.assign(
+      new SyntaxError('Unexpected token s in JSON at position 10: {"secret'),
+      {
+        status: 400,
+        statusCode: 400,
+        expose: true,
+        type: 'entity.parse.failed',
+      },
+    );
+
+    new AllExceptionsFilter(mockLogger).catch(err, host);
+
+    expect(status).toHaveBeenCalledWith(HttpStatus.BAD_REQUEST);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: HttpStatus.BAD_REQUEST,
+        code: 'invalid_input',
+        message: 'Invalid request',
+      }),
+    );
+    expect(JSON.stringify(json.mock.calls[0][0])).not.toContain('secret');
+    expect(mockLogger.error).not.toHaveBeenCalled();
+    expect(mockLogger.warn).toHaveBeenCalledWith(
+      expect.not.objectContaining({ err: expect.anything() }),
+      expect.stringContaining('400'),
+    );
+  });
+
+  it('maps body-parser payload-too-large errors to 413 payload_too_large', () => {
+    const mockLogger = createMockLogger();
+    const { host, status, json } = createHost();
+    const err = Object.assign(new Error('request entity too large'), {
+      status: 413,
+      statusCode: 413,
+      expose: true,
+      type: 'entity.too.large',
+    });
+
+    new AllExceptionsFilter(mockLogger).catch(err, host);
+
+    expect(status).toHaveBeenCalledWith(HttpStatus.PAYLOAD_TOO_LARGE);
+    expect(json).toHaveBeenCalledWith(
+      expect.objectContaining({
+        statusCode: HttpStatus.PAYLOAD_TOO_LARGE,
+        code: 'payload_too_large',
+        message: 'Payload too large',
+      }),
+    );
+    expect(mockLogger.error).not.toHaveBeenCalled();
+    expect(mockLogger.warn).toHaveBeenCalled();
+  });
+
+  it('keeps non-exposed errors with a status as 500 internal_error', () => {
+    const mockLogger = createMockLogger();
+    const { host, status } = createHost();
+    const err = Object.assign(new Error('upstream'), { status: 404, expose: false });
+
+    new AllExceptionsFilter(mockLogger).catch(err, host);
+
+    expect(status).toHaveBeenCalledWith(HttpStatus.INTERNAL_SERVER_ERROR);
+    expect(mockLogger.error).toHaveBeenCalled();
+  });
 });

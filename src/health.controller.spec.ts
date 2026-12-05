@@ -5,12 +5,15 @@ import { HealthController } from './health.controller';
 import { PrismaService } from './prisma/prisma.service';
 import { RedisService } from './redis/redis.service';
 import { RabbitMqService } from './rabbitmq/rabbitmq.service';
+import { markShuttingDown, resetShutdownStateForTests } from './common/shutdown/shutdown';
 
 describe('HealthController', () => {
   let controller: HealthController;
   let prisma: { $queryRaw: jest.Mock };
   let redis: { ping: jest.Mock };
   let rabbitmq: { isEnabled: jest.Mock; checkConnection: jest.Mock };
+
+  afterEach(() => resetShutdownStateForTests());
 
   beforeEach(async () => {
     prisma = { $queryRaw: jest.fn().mockResolvedValue([{ '?column?': 1 }]) };
@@ -42,6 +45,26 @@ describe('HealthController', () => {
     expect(body.checks.redis).toBe('ok');
     expect(body.checks.rabbitmq).toBe('ok');
     expect(res.status).not.toHaveBeenCalled();
+  });
+
+  it.each(['ready', 'check'] as const)(
+    '%s returns shutting_down with HTTP 503 once shutdown starts',
+    async (probe) => {
+      markShuttingDown();
+      const res = { status: jest.fn().mockReturnThis() } as unknown as Response;
+
+      const body = await controller[probe](res);
+
+      expect(body.status).toBe('shutting_down');
+      expect(body.checks).toBeDefined();
+      expect(body.timestamp).toEqual(expect.any(String));
+      expect(res.status).toHaveBeenCalledWith(HttpStatus.SERVICE_UNAVAILABLE);
+    },
+  );
+
+  it('keeps liveness at ok during shutdown', () => {
+    markShuttingDown();
+    expect(controller.live().status).toBe('ok');
   });
 
   it('returns degraded with HTTP 503 when postgres is unreachable', async () => {

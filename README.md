@@ -51,6 +51,8 @@ Then inspect:
 - Compatibility health endpoint: `http://localhost:3000/health`
 - RabbitMQ management: `http://localhost:15672`
 
+Infrastructure ports (5432, 6379, 5672, 15672) are bound to `127.0.0.1` only: the example credentials are not reachable from the local network.
+
 The local setup command performs the same dependency and migration flow:
 
 ```bash
@@ -84,7 +86,21 @@ Synchronous calls use HTTP; asynchronous integration uses the canonical `Hypatia
 - Events contain `eventId`, `type`, `occurredAt`, optional `correlationId`, and `payload`.
 - Readiness reflects the dependencies required by the selected runtime mode.
 - Example JWT and API-key values are for local development only.
+- Malformed or oversized request bodies return `400 invalid_input` / `413 payload_too_large` with generic messages; parser output is never echoed.
+- Graceful shutdown (`SIGTERM`/`SIGINT`): `/health` and `/health/ready` immediately return `503 shutting_down` (liveness stays `200`), the consumer stops, in-flight messages drain (up to 10 s), the HTTP server closes, and only then Prisma and Redis disconnect. If shutdown takes longer than 25 s (below the k8s default 30 s grace period), the process logs and exits with code 1. Idle keep-alive sockets are not force-closed; the deadline bounds them.
+- Rate limiting is shared through Redis in production and fails open when Redis is unavailable ([ADR 0009](docs/adr/0009-throttler-fails-open-on-storage-outage.md)); readiness reports the outage.
 - This repository is a GitHub template, not an npm package (`"private": true`).
+
+## Production requirements
+
+Set `NODE_ENV=production` explicitly: it enables the checks below, Redis-backed rate limiting, and disables Swagger. The service refuses to boot when:
+
+- neither `ARGUS_JWT_SECRET` nor `INTERNAL_API_KEY` is set;
+- `ARGUS_JWT_SECRET` is shorter than 32 characters, or is set without `ARGUS_JWT_ISSUER` and `ARGUS_JWT_AUDIENCE`;
+- `INTERNAL_API_KEY` is shorter than 32 characters or a documented placeholder;
+- `RABBITMQ_MODE` is `publisher`/`consumer` and `RABBITMQ_URL` is missing or the localhost dev default.
+
+The runtime image ships production dependencies only, so it cannot run `prisma migrate deploy`. Run migrations from a separate job (for example the `builder` stage, as `docker compose` does locally) before rolling out.
 
 ## Quality checks
 
@@ -94,7 +110,7 @@ npm run type-check
 npm test -- --runInBand
 npm run test:scripts
 npm run build
-npm audit --audit-level=high
+npm audit --omit=dev --audit-level=high
 ```
 
 CI keeps quality, dependency/secret scanning, and container scanning as separate gates.

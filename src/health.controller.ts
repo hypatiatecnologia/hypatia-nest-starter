@@ -4,6 +4,7 @@ import { SkipThrottle } from '@nestjs/throttler';
 import { Response } from 'express';
 import { withTimeout } from './common/async/with-timeout';
 import { Public } from './common/auth/public.decorator';
+import { isShuttingDown } from './common/shutdown/shutdown';
 import { PrismaService } from './prisma/prisma.service';
 import { RedisService } from './redis/redis.service';
 import { RabbitMqService } from './rabbitmq/rabbitmq.service';
@@ -16,6 +17,9 @@ import { RabbitMqService } from './rabbitmq/rabbitmq.service';
  * GET /health/ready — readiness: dependencies reachable; 503 removes the
  *                     instance from load balancing until they recover.
  * GET /health       — alias of /health/ready (backwards compatibility).
+ *
+ * Once SIGTERM/SIGINT arrives, readiness answers 503 `shutting_down` so the
+ * load balancer stops routing while in-flight work drains; liveness stays 200.
  *
  * All three are @Public and @SkipThrottle — probes run before any credential
  * exists and must not consume the global rate-limit bucket. Orchestrators
@@ -67,13 +71,16 @@ export class HealthController {
     const [postgres, redis] = await Promise.all([this.checkPostgres(), this.checkRedis()]);
     const checks = { postgres, redis, rabbitmq: this.checkRabbitmq() };
 
-    const ok = this.isHealthy(checks);
-    if (!ok) {
+    let status = this.isHealthy(checks) ? 'ok' : 'degraded';
+    if (isShuttingDown()) {
+      status = 'shutting_down';
+    }
+    if (status !== 'ok') {
       res.status(HttpStatus.SERVICE_UNAVAILABLE);
     }
 
     return {
-      status: ok ? 'ok' : 'degraded',
+      status,
       checks,
       timestamp: new Date().toISOString(),
     };
