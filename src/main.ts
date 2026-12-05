@@ -4,6 +4,7 @@ import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import { Logger } from 'nestjs-pino';
 import { AppModule } from './app.module';
 import { configureApp } from './app.setup';
+import { registerShutdownSignals } from './common/shutdown/shutdown';
 import { formatStartupLogMessage, printStartupBanner } from './common/startup/startup-banner';
 import { AppConfig } from './config/configuration';
 
@@ -25,6 +26,10 @@ async function bootstrap() {
   const app = await NestFactory.create(await AppModule.register(), { bufferLogs: true });
 
   // Graceful shutdown on SIGTERM/SIGINT (Docker, k8s rolling deploys).
+  // Registered first so readiness flips to 503 before Nest's close() starts,
+  // and a hung close() is cut by a 25 s deadline. forceCloseConnections stays
+  // off: the Express adapter would destroy every socket, in-flight ones too.
+  registerShutdownSignals(app.get(Logger));
   app.enableShutdownHooks();
 
   // Correlation middleware, helmet, and validation — shared with e2e tests.

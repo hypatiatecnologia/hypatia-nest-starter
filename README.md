@@ -87,7 +87,7 @@ Synchronous calls use HTTP; asynchronous integration uses the canonical `Hypatia
 - Readiness reflects the dependencies required by the selected runtime mode.
 - Example JWT and API-key values are for local development only.
 - Malformed or oversized request bodies return `400 invalid_input` / `413 payload_too_large` with generic messages; parser output is never echoed.
-- Graceful shutdown (`SIGTERM`/`SIGINT`): the consumer stops, in-flight messages drain (up to 10 s), the HTTP server closes, and only then Prisma and Redis disconnect.
+- Graceful shutdown (`SIGTERM`/`SIGINT`): `/health` and `/health/ready` immediately return `503 shutting_down` (liveness stays `200`), the consumer stops, in-flight messages drain (up to 10 s), the HTTP server closes, and only then Prisma and Redis disconnect. If shutdown takes longer than 25 s (below the k8s default 30 s grace period), the process logs and exits with code 1. Idle keep-alive sockets are not force-closed; the deadline bounds them.
 - Rate limiting is shared through Redis in production and fails open when Redis is unavailable ([ADR 0009](docs/adr/0009-throttler-fails-open-on-storage-outage.md)); readiness reports the outage.
 - This repository is a GitHub template, not an npm package (`"private": true`).
 
