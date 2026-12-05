@@ -30,7 +30,7 @@ export type NodeEnv = 'development' | 'test' | 'production';
  */
 const DEV_RABBITMQ_URL = 'amqp://hypatia:hypatia-rabbitmq-dev@localhost:5672';
 
-/** Practical floor for HS256 secrets: 32 bytes (256 bits). */
+/** Practical floor for HS256 secrets and the internal API key: 32 bytes (256 bits). */
 const MIN_JWT_SECRET_LENGTH = 32;
 
 export interface AppConfig {
@@ -99,6 +99,8 @@ function refineProductionEnv(
     RABBITMQ_MODE: 'off' | 'publisher' | 'consumer';
     RABBITMQ_URL?: string;
     ARGUS_JWT_SECRET?: string;
+    ARGUS_JWT_ISSUER?: string;
+    ARGUS_JWT_AUDIENCE?: string;
     INTERNAL_API_KEY?: string;
   },
   ctx: z.RefinementCtx,
@@ -138,6 +140,28 @@ function refineProductionEnv(
       code: z.ZodIssueCode.custom,
       path: ['ARGUS_JWT_SECRET'],
       message: `ARGUS_JWT_SECRET must be at least ${MIN_JWT_SECRET_LENGTH} characters in production`,
+    });
+  }
+
+  // Without iss/aud pinning, any token signed with a secret shared with another
+  // service would be accepted here.
+  if (jwtSecret) {
+    for (const key of ['ARGUS_JWT_ISSUER', 'ARGUS_JWT_AUDIENCE'] as const) {
+      if (!env[key]?.trim()) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: `${key} is required in production when ARGUS_JWT_SECRET is set`,
+        });
+      }
+    }
+  }
+
+  if (apiKey && apiKey.length < MIN_JWT_SECRET_LENGTH) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['INTERNAL_API_KEY'],
+      message: `INTERNAL_API_KEY must be at least ${MIN_JWT_SECRET_LENGTH} characters in production`,
     });
   }
 }
