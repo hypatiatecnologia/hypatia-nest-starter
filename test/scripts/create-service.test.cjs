@@ -83,7 +83,22 @@ test('excludes environment variants and credential directories from the copy', (
   assert.notEqual(result.status, 0);
   const args = result.stdout.split('\n');
   const exclusions = args.filter((_, index) => args[index - 1] === '--exclude');
-  for (const pattern of ['.env', '.env.*', 'secrets', '.aws', '.ssh']) {
+  for (const pattern of [
+    '/node_modules', '/dist', '/coverage', '/secrets', '/.git', '/.claude',
+    '.env', '.env.*', '.aws', '.ssh', '.DS_Store', '*.log',
+  ]) {
     assert.ok(exclusions.includes(pattern), `Missing copy exclusion: ${pattern}`);
   }
+  for (const pattern of ['node_modules', 'dist', 'coverage', 'secrets', '.git']) {
+    assert.ok(!exclusions.includes(pattern), `Unanchored copy exclusion: ${pattern}`);
+  }
+});
+
+test('renames placeholders once when the service name contains a placeholder', () => {
+  const { root, script } = fixture();
+  execFileSync('/bin/bash', [script, 'hypatia-service-orders', 'api'], { stdio: 'pipe' });
+  const target = join(root, 'hypatia-service-orders');
+  assert.equal(require(join(target, 'package.json')).name, 'hypatia-service-orders');
+  assert.match(readFileSync(join(target, '.env.example'), 'utf8'), /^SERVICE_NAME=hypatia-service-orders$/m);
+  assert.equal(readFileSync(join(target, 'README.md'), 'utf8'), '# hypatia-service-orders\n');
 });
