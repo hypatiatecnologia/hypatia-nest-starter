@@ -11,5 +11,5 @@ paths = [
   '''(?i)^README\.md$''',
 ]
 regexes = [
-  '''(?i)change-me''',
+  '''change-me-local-dev''',
 ]
