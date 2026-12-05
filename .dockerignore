@@ -6,3 +6,14 @@ dist
 !**/.env.example
 *.log
 coverage
+# Not needed to build or run — keeps the context small and the COPY cache stable.
+.claude
+.cursor
+.devcontainer
+.github
+.husky
+assets
+docs
+specs
+test
+*.md
