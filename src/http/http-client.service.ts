@@ -8,6 +8,11 @@ export interface HttpClientRequestOptions {
   body?: unknown;
   timeoutMs?: number;
   /**
+   * Overall budget for the whole call: every attempt plus backoffs.
+   * Defaults to 2 x timeoutMs (20s with the default 10s timeout).
+   */
+  deadlineMs?: number;
+  /**
    * Opt into retries for non-idempotent requests (POST). Only safe when the
    * upstream endpoint deduplicates (e.g. accepts an idempotency key) —
    * a retried POST that DID reach the server applies its effect twice.
@@ -20,9 +25,21 @@ export interface HttpClientRequestOptions {
  * Uses native fetch (Node 20+) — no extra dependency.
  *
  * Retries idempotent methods (GET, PUT, DELETE) up to MAX_ATTEMPTS times on
- * transient errors — HTTP 429/502/503/504, network failures, and timeouts —
- * with jittered exponential backoff.
+ * transient errors — HTTP 429/502/503/504, network failures (TypeError
+ * 'fetch failed' or a coded network cause), and timeouts — with full-jitter
+ * exponential backoff (200ms base). Retry-After on 429/503 (seconds or
+ * HTTP-date) replaces the backoff. Other TypeErrors (invalid URL, body
+ * serialization) are programming errors and are never retried.
  * POST is never retried unless `options.retry` is set explicitly.
+ *
+ * Each attempt is bounded by `timeoutMs` (default 10s) and the whole call,
+ * backoffs included, by `deadlineMs` (default 2 x timeoutMs). No retry starts
+ * if its wait would cross the deadline; the last error is rethrown.
+ *
+ * Redirects are NOT followed (`redirect: 'manual'`): a 3xx rejects with
+ * HttpClientError(3xx). Following would forward custom headers such as
+ * x-api-key to whatever host the Location points at; internal service URLs
+ * should be configured with their final address.
  *
  * Usage (inject it — HttpClientModule is global):
  *   const order = await this.http.get<Order>(`${ordersBaseUrl}/orders/${id}`);
@@ -36,6 +53,17 @@ export class HttpClientService {
   private static readonly MAX_ATTEMPTS = 3;
   private static readonly RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
   private static readonly IDEMPOTENT_METHODS = new Set(['GET', 'PUT', 'DELETE']);
+  private static readonly DEFAULT_TIMEOUT_MS = 10_000;
+  private static readonly BACKOFF_BASE_MS = 200;
+  private static readonly NETWORK_ERROR_CODES = new Set([
+    'ECONNRESET',
+    'ECONNREFUSED',
+    'ENOTFOUND',
+    'EAI_AGAIN',
+    'ETIMEDOUT',
+  ]);
+
+  private readonly retryAfterMs = new WeakMap<object, number>();
 
   async get<T>(url: string, options: HttpClientRequestOptions = {}): Promise<T> {
     return this.requestWithRetry<T>('GET', url, options);
@@ -57,24 +85,38 @@ export class HttpClientService {
     method: string,
     url: string,
     options: HttpClientRequestOptions,
-    attempt = 1,
   ): Promise<T> {
-    try {
-      return await this.executeRequest<T>(method, url, options);
-    } catch (error) {
-      const methodIsRetryable =
-        options.retry ?? HttpClientService.IDEMPOTENT_METHODS.has(method.toUpperCase());
-      const shouldRetry =
-        methodIsRetryable &&
-        this.isTransientError(error) &&
-        attempt < HttpClientService.MAX_ATTEMPTS;
+    // Serialize once, outside the retry loop: a non-serializable body is a
+    // programming error, not a transient failure.
+    const body = options.body === undefined ? undefined : JSON.stringify(options.body);
+    const timeoutMs = options.timeoutMs ?? HttpClientService.DEFAULT_TIMEOUT_MS;
+    const deadline = Date.now() + (options.deadlineMs ?? timeoutMs * 2);
+    const methodIsRetryable =
+      options.retry ?? HttpClientService.IDEMPOTENT_METHODS.has(method.toUpperCase());
 
-      if (!shouldRetry) throw error;
-
-      // Full jitter: spreads concurrent retries instead of synchronizing them.
-      // eslint-disable-next-line sonarjs/pseudo-random -- jitter, not security
-      await this.delay(Math.random() * 100 * 2 ** attempt);
-      return this.requestWithRetry<T>(method, url, options, attempt + 1);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const attemptTimeout = Math.min(timeoutMs, deadline - Date.now());
+        return await this.executeRequest<T>(method, url, options, body, attemptTimeout);
+      } catch (error) {
+        if (
+          !methodIsRetryable ||
+          !this.isTransientError(error) ||
+          attempt >= HttpClientService.MAX_ATTEMPTS
+        ) {
+          throw error;
+        }
+        const remaining = deadline - Date.now();
+        const retryAfter = this.retryAfterMs.get(error as object);
+        // Full jitter: spreads concurrent retries instead of synchronizing them.
+        const wait =
+          retryAfter ??
+          // eslint-disable-next-line sonarjs/pseudo-random -- jitter, not security
+          Math.random() * HttpClientService.BACKOFF_BASE_MS * 2 ** attempt;
+        // Never start a backoff/attempt that cannot finish inside the deadline.
+        if (wait >= remaining) throw error;
+        await this.delay(wait);
+      }
     }
   }
 
@@ -82,22 +124,27 @@ export class HttpClientService {
     method: string,
     url: string,
     options: HttpClientRequestOptions,
+    body: string | undefined,
+    timeoutMs: number,
   ): Promise<T> {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), options.timeoutMs ?? 10_000);
+    const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const headers = this.buildHeaders(options.headers);
-      const init: RequestInit = { method, headers, signal: controller.signal };
+      const init: RequestInit = { method, headers, signal: controller.signal, redirect: 'manual' };
 
-      if (options.body !== undefined) {
+      if (body !== undefined) {
         headers['content-type'] = 'application/json';
-        init.body = JSON.stringify(options.body);
+        init.body = body;
       }
 
       const response = await fetch(url, init);
       if (!response.ok) {
-        throw new HttpClientError(response.status, method, url);
+        const error = new HttpClientError(response.status, method, url);
+        const retryAfter = this.parseRetryAfter(response);
+        if (retryAfter !== undefined) this.retryAfterMs.set(error, retryAfter);
+        throw error;
       }
 
       if (response.status === 204) {
@@ -126,16 +173,33 @@ export class HttpClientService {
     }
   }
 
+  /** Retry-After (delta-seconds or HTTP-date) on 429/503, in milliseconds. */
+  private parseRetryAfter(response: Response): number | undefined {
+    if (response.status !== 429 && response.status !== 503) return undefined;
+    const value = response.headers?.get('retry-after')?.trim();
+    if (!value) return undefined;
+    if (/^\d+$/.test(value)) return Number(value) * 1_000;
+    const date = Date.parse(value);
+    return Number.isNaN(date) ? undefined : Math.max(0, date - Date.now());
+  }
+
   private isTransientError(error: unknown): boolean {
     if (error instanceof HttpClientError) {
       return HttpClientService.RETRYABLE_STATUSES.has(error.statusCode);
     }
 
-    // fetch (undici) rejects with TypeError on network failures (DNS,
-    // connection refused/reset) and with an AbortError DOMException when the
-    // timeout controller fires — both are transient by nature.
+    // AbortError: the per-attempt timeout fired (or the body read was cut).
     const name = (error as { name?: string } | null)?.name;
-    return error instanceof TypeError || name === 'AbortError';
+    if (name === 'AbortError') return true;
+
+    // undici rejects network failures with TypeError('fetch failed') and a
+    // coded cause. Other TypeErrors (invalid URL, bad header) are bugs.
+    if (!(error instanceof TypeError)) return false;
+    const code = (error as { cause?: { code?: unknown } }).cause?.code;
+    if (typeof code === 'string') {
+      return HttpClientService.NETWORK_ERROR_CODES.has(code) || code.startsWith('UND_ERR_');
+    }
+    return error.message === 'fetch failed';
   }
 
   private buildHeaders(extra?: Record<string, string>): Record<string, string> {
